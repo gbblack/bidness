@@ -6,7 +6,7 @@ SELECT
     description,
     created_at,
     last_modified
-FROM books
+FROM book_details
 WHERE public_id = $1
   AND deleted_at IS NULL;
 
@@ -18,7 +18,7 @@ SELECT
     description,
     created_at,
     last_modified
-FROM books
+FROM book_details
 WHERE deleted_at IS NULL
 ORDER BY created_at DESC, id DESC
 LIMIT $1
