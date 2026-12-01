@@ -1,32 +1,54 @@
-# React + TypeScript + Vite
+# Bidness – Frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+The frontend for **Bidness**, built with React and TypeScript as part of the Bidness monorepo.
 
-Currently, two official plugins are available:
+## Tech Stack
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- **React** – UI development
+- **TypeScript** – Type safety
+- **Vite** – Development server and build tooling
+- **React Compiler** – React optimisation
+- **Tailwind CSS** – Styling
+- **React Router** – Client-side routing
+- **Axios** – API communication
+- **Oxlint** – Code linting
+- **Prettier** – Code formatting
 
-## React Compiler
+## Getting Started
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+### Prerequisites
 
-## Expanding the Oxlint configuration
+- Node.js
+- pnpm
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
+### Install Dependencies
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+Run from the repository root:
+
+```bash
+pnpm install
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+### Start Development Server
+
+```bash
+pnpm --filter web-app dev
+```
+
+The frontend runs locally at `http://localhost:5173`.
+
+### Production Build
+
+```bash
+pnpm --filter web-app build
+```
+
+### Preview Production Build
+
+```bash
+pnpm --filter web-app preview
+```
+
+## Development
+
+The frontend is managed within the Bidness pnpm monorepo. Dependencies are managed using pnpm, with shared workspace configuration at the repository root.
