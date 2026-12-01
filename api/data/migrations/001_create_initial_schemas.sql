@@ -1,60 +1,61 @@
--- Normalised schema: every fact is stored once and enforced by the database.
--- Writes pay for integrity (constraints, deferred FK checks, triggers); reads
--- stay cheap through targeted indexes and the views at the bottom of the file.
+-- Normalised schema (4NF): every fact is stored once and enforced by the
+-- database. Writes pay for integrity (constraints, deferred FK checks,
+-- triggers); reads stay cheap through targeted indexes and the views at the
+-- bottom of the file.
 --
--- public  : the catalogue and the profiles credited in it, safe to expose.
--- private : users and everything tied to them (credentials, team access,
---           lists). Private tables point at public ones, never the reverse.
+-- created_at, last_modified and deleted_at are row metadata, not part of the
+-- data model, and are ignored when reasoning about normal form.
+--
+-- public  : the catalogue and the contributors credited in it, safe to expose.
+-- private : users and everything tied to them (credentials). Private tables
+--           point at public ones, never the reverse.
 
 CREATE SCHEMA IF NOT EXISTS private;
 
-CREATE OR REPLACE FUNCTION is_valid_isbn13(isbn TEXT)
-RETURNS BOOLEAN
-LANGUAGE sql
-IMMUTABLE STRICT
-AS $$
-    SELECT CASE
-        WHEN isbn ~ '^97[89][0-9]{10}$' THEN (
-            SELECT SUM(substr(isbn, i, 1)::INT * CASE WHEN i % 2 = 0 THEN 3 ELSE 1 END)
-            FROM generate_series(1, 13) AS i
-        ) % 10 = 0
-        ELSE FALSE
-    END;
-$$;
+-- Search support: trigram matching (substring and fuzzy) and accent folding
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS unaccent;
 
 -- ---------------------------------------------------------------------------
 -- Public catalogue
 -- ---------------------------------------------------------------------------
 
--- The account at the centre of the model (DoneDone's "account"): the public
--- identity that is credited or publishes, and that users join through teams.
--- An individual (author, translator, narrator, ...) or an organisation
--- (publisher, studio, collective, ...). What a profile did is recorded on the
--- credit, not here. A profile with no members is simply unclaimed, e.g. a
--- historical author, just as a user can exist without a login.
-CREATE TABLE IF NOT EXISTS profiles (
+-- Anyone who can be credited on an edition: an author,
+-- translator, narrator, publisher. What they did is recorded on the credit,
+-- not here, so the same contributor can author one book and translate another.
+CREATE TABLE IF NOT EXISTS contributors (
     id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     public_id       UUID NOT NULL DEFAULT uuidv7() UNIQUE,
 
-    kind            VARCHAR(20) NOT NULL CHECK (kind IN ('individual', 'organization')),
-    name            VARCHAR(255) NOT NULL CHECK (btrim(name) <> ''),
+    name            VARCHAR(255) NOT NULL,
     bio             TEXT,
-    website         VARCHAR(2048) CHECK (website ~ '^https?://[^[:space:]]+$'),
 
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_modified   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     deleted_at      TIMESTAMPTZ,
 
-    -- Target for FKs that only accept one kind of profile
-    UNIQUE (id, kind),
-
     CHECK (last_modified >= created_at),
     CHECK (deleted_at IS NULL OR deleted_at >= created_at)
 );
 
--- A book is the abstract work. Everything about a specific publication,
--- including its title and its original publication, lives on editions.
-CREATE TABLE IF NOT EXISTS books (
+-- Formats as data, so a new product (e.g. serialised chapters, braille) is an
+-- INSERT rather than a migration. The medium groups formats for filtering.
+CREATE TABLE IF NOT EXISTS edition_formats (
+    code            VARCHAR(20) PRIMARY KEY,
+    label           VARCHAR(50) NOT NULL,
+    medium          VARCHAR(10) NOT NULL
+);
+
+INSERT INTO edition_formats (code, label, medium) VALUES
+    ('hardcover', 'Hardcover', 'print'),
+    ('paperback', 'Paperback', 'print'),
+    ('ebook', 'Ebook', 'digital'),
+    ('audiobook', 'Audiobook', 'audio')
+ON CONFLICT (code) DO NOTHING;
+
+-- A work is the abstract book. It owns nothing descriptive of its own: its
+-- title, language and first publication are those of its original edition.
+CREATE TABLE IF NOT EXISTS works (
     id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     public_id           UUID NOT NULL DEFAULT uuidv7() UNIQUE,
 
@@ -68,117 +69,89 @@ CREATE TABLE IF NOT EXISTS books (
     CHECK (deleted_at IS NULL OR deleted_at >= created_at)
 );
 
+-- One concrete publication of a work: the original, a translation, an
+-- audiobook, a reissue. Whether it is any of those is derived (read layer),
+-- never stored as a flag.
 CREATE TABLE IF NOT EXISTS editions (
-    id                          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    public_id                   UUID NOT NULL DEFAULT uuidv7() UNIQUE,
+    id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    public_id           UUID NOT NULL DEFAULT uuidv7() UNIQUE,
 
-    book_id                     BIGINT NOT NULL REFERENCES books(id),
-    translated_from_edition_id  BIGINT,
-    publisher_id                BIGINT,
-    -- Constant, so the FK below can require the publisher to be an organisation
-    publisher_kind              VARCHAR(20) GENERATED ALWAYS AS ('organization') STORED,
+    work_id             BIGINT NOT NULL REFERENCES works(id),
+    -- The edition this one was produced from: the source of a translation,
+    -- the text an audiobook narrates, the edition a revision updates
+    based_on_edition_id BIGINT,
+    format              VARCHAR(20) NOT NULL REFERENCES edition_formats(code),
 
-    title                       VARCHAR(500) NOT NULL CHECK (btrim(title) <> ''),
-    description                 TEXT,
-    -- BCP 47 language tag, e.g. 'en', 'pt-BR'
-    language                    VARCHAR(35) NOT NULL
-                                CHECK (language ~ '^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$'),
-    format                      VARCHAR(20)
-                                CHECK (format IN ('hardcover', 'paperback', 'ebook', 'audiobook')),
-    edition_label               VARCHAR(100),
-    published_on                DATE,
-    isbn_13                     CHAR(13) CHECK (is_valid_isbn13(isbn_13)),
+    title               VARCHAR(500) NOT NULL,
+    subtitle            VARCHAR(500),
+    description         TEXT,
+    language            VARCHAR(35) NOT NULL,
+    edition_label       VARCHAR(100),
+    published_on        DATE,
 
-    created_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_modified               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    deleted_at                  TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_modified       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at          TIMESTAMPTZ,
 
-    -- Target for composite FKs that pin an edition to a specific book
-    UNIQUE (id, book_id),
+    -- Target for composite FKs that pin an edition to a specific work
+    UNIQUE (id, work_id),
 
-    -- A translation's source must be an edition of the same book
-    FOREIGN KEY (translated_from_edition_id, book_id) REFERENCES editions (id, book_id),
-    CHECK (translated_from_edition_id <> id),
-
-    FOREIGN KEY (publisher_id, publisher_kind) REFERENCES profiles (id, kind),
+    -- A source must be an edition of the same work, and never itself
+    FOREIGN KEY (based_on_edition_id, work_id) REFERENCES editions (id, work_id),
+    CHECK (based_on_edition_id <> id),
 
     CHECK (last_modified >= created_at),
     CHECK (deleted_at IS NULL OR deleted_at >= created_at)
 );
 
--- books <-> editions is circular, so the original edition FK is deferred to
+-- works <-> editions is circular, so the original edition FK is deferred to
 -- commit. Being composite, it also guarantees the original edition belongs to
--- the same book. Wrapped in DO because ADD CONSTRAINT has no IF NOT EXISTS.
+-- the same work. Wrapped in DO because ADD CONSTRAINT has no IF NOT EXISTS.
 DO $$
 BEGIN
     IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'books_original_edition_fk'
+        SELECT 1 FROM pg_constraint WHERE conname = 'works_original_edition_fk'
     ) THEN
-        ALTER TABLE books
-            ADD CONSTRAINT books_original_edition_fk
-            FOREIGN KEY (original_edition_id, id) REFERENCES editions (id, book_id)
+        ALTER TABLE works
+            ADD CONSTRAINT works_original_edition_fk
+            FOREIGN KEY (original_edition_id, id) REFERENCES editions (id, work_id)
             DEFERRABLE INITIALLY DEFERRED;
     END IF;
 END
 $$;
 
 -- Credit roles as data, so a new kind of credit is an INSERT rather than a
--- schema change. Each role applies either to the work (book) or to a specific
--- publication (edition), and the credit tables below only accept roles of
--- their own scope.
+-- schema change. Publishing is a credit too, which lets an individual
+-- self-publish and lets co-publishers or imprints be added later.
 CREATE TABLE IF NOT EXISTS credit_roles (
-    code            VARCHAR(20) PRIMARY KEY CHECK (code ~ '^[a-z][a-z_]*$'),
-    label           VARCHAR(50) NOT NULL CHECK (btrim(label) <> ''),
-    applies_to      VARCHAR(10) NOT NULL CHECK (applies_to IN ('book', 'edition')),
-
-    -- Target for the scoped FKs on book_credits and edition_credits
-    UNIQUE (code, applies_to)
+    code            VARCHAR(20) PRIMARY KEY,
+    label           VARCHAR(50) NOT NULL
 );
 
-INSERT INTO credit_roles (code, label, applies_to) VALUES
-    ('author', 'Author', 'book'),
-    ('translator', 'Translator', 'edition'),
-    ('editor', 'Editor', 'edition'),
-    ('illustrator', 'Illustrator', 'edition'),
-    ('narrator', 'Narrator', 'edition')
+INSERT INTO credit_roles (code, label) VALUES
+    ('author', 'Author'),
+    ('translator', 'Translator'),
+    ('editor', 'Editor'),
+    ('copy_editor', 'Copy editor'),
+    ('illustrator', 'Illustrator'),
+    ('cover_artist', 'Cover artist'),
+    ('narrator', 'Narrator'),
+    ('publisher', 'Publisher')
 ON CONFLICT (code) DO NOTHING;
 
--- Credits on the work, e.g. its authors. Any profile can be credited (an
--- individual, or an organisation such as a collective).
-CREATE TABLE IF NOT EXISTS book_credits (
-    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-
-    book_id         BIGINT NOT NULL REFERENCES books(id),
-    profile_id      BIGINT NOT NULL REFERENCES profiles(id),
-    role            VARCHAR(20) NOT NULL,
-    -- Constant, so the FK below only accepts book-scoped roles
-    role_applies_to VARCHAR(10) GENERATED ALWAYS AS ('book') STORED,
-
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_modified   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    deleted_at      TIMESTAMPTZ,
-
-    FOREIGN KEY (role, role_applies_to) REFERENCES credit_roles (code, applies_to),
-
-    CHECK (last_modified >= created_at),
-    CHECK (deleted_at IS NULL OR deleted_at >= created_at)
-);
-
--- Credits on one specific publication, e.g. its translator or narrator
-CREATE TABLE IF NOT EXISTS edition_credits (
+-- Every credit is made on an edition. A work's credits are derived from its
+-- editions (see credit_details), so e.g. a work's authors are those
+-- credited on its original edition.
+CREATE TABLE IF NOT EXISTS credits (
     id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 
     edition_id      BIGINT NOT NULL REFERENCES editions(id),
-    profile_id      BIGINT NOT NULL REFERENCES profiles(id),
-    role            VARCHAR(20) NOT NULL,
-    -- Constant, so the FK below only accepts edition-scoped roles
-    role_applies_to VARCHAR(10) GENERATED ALWAYS AS ('edition') STORED,
+    contributor_id  BIGINT NOT NULL REFERENCES contributors(id),
+    role            VARCHAR(20) NOT NULL REFERENCES credit_roles(code),
 
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_modified   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     deleted_at      TIMESTAMPTZ,
-
-    FOREIGN KEY (role, role_applies_to) REFERENCES credit_roles (code, applies_to),
 
     CHECK (last_modified >= created_at),
     CHECK (deleted_at IS NULL OR deleted_at >= created_at)
@@ -188,18 +161,15 @@ CREATE TABLE IF NOT EXISTS edition_credits (
 -- Private user data
 -- ---------------------------------------------------------------------------
 
--- A person using the platform: personal information only. There is
--- deliberately no user "type": every user can read, and acting as an author or
--- publisher comes from being in one of that profile's teams. Credentials live on
--- logins, so a user can exist before they can sign in (e.g. an author invited
--- by their publisher).
+-- The person behind one login, identified by their email: one email, one
+-- user. Credentials live in their own table, so a user can exist before they
+-- can sign in.
 CREATE TABLE IF NOT EXISTS private.users (
     id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     public_id       UUID NOT NULL DEFAULT uuidv7() UNIQUE,
 
-    email           VARCHAR(320) NOT NULL
-                    CHECK (email = lower(btrim(email)) AND email ~ '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'),
-    display_name    VARCHAR(100) NOT NULL CHECK (btrim(display_name) <> ''),
+    email           VARCHAR(320) NOT NULL,
+    display_name    VARCHAR(100) NOT NULL,
 
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_modified   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -209,107 +179,17 @@ CREATE TABLE IF NOT EXISTS private.users (
     CHECK (deleted_at IS NULL OR deleted_at >= created_at)
 );
 
--- Credentials, kept thin and separate from personal information. The FK lives
--- here (not on users) so it can be required, and UNIQUE makes it one-to-one.
+-- Credentials, kept thin and separate from personal information. Sign-in is
+-- by the user's email; UNIQUE on user_id makes it one credential per user.
 -- Removing credentials is a hard delete, so there is no deleted_at.
-CREATE TABLE IF NOT EXISTS private.logins (
+CREATE TABLE IF NOT EXISTS private.credentials (
     id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 
     user_id         BIGINT NOT NULL UNIQUE REFERENCES private.users(id),
-    username        VARCHAR(30) NOT NULL UNIQUE CHECK (username ~ '^[a-z0-9][a-z0-9_.]{2,29}$'),
-    password_hash   TEXT NOT NULL
-                    CHECK (password_hash ~ '^\$(2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}|argon2id\$.+)$'),
+    password_hash   TEXT NOT NULL,
 
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_modified   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-
-    CHECK (last_modified >= created_at)
-);
-
--- Groups of users within a profile (DoneDone's "companies"), e.g. a
--- publisher's in-house staff, an editorial team, an external distributor, or an
--- author's literary agency. Access is granted to the team, not to individual
--- members: everyone in a team can do what the team can do.
---   manage : everything, including the profile itself and its teams
---   edit   : the profile's catalogue and credits
---   view   : read-only access to private information about the profile
-CREATE TABLE IF NOT EXISTS private.teams (
-    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    public_id       UUID NOT NULL DEFAULT uuidv7() UNIQUE,
-
-    profile_id      BIGINT NOT NULL REFERENCES profiles(id),
-    name            VARCHAR(255) NOT NULL CHECK (btrim(name) <> ''),
-    access          VARCHAR(10) NOT NULL CHECK (access IN ('manage', 'edit', 'view')),
-
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_modified   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    deleted_at      TIMESTAMPTZ,
-
-    CHECK (last_modified >= created_at),
-    CHECK (deleted_at IS NULL OR deleted_at >= created_at)
-);
-
--- A user's place in a team, and through it their access to the team's
--- profile. Details specific to that relationship (work contact email) live
--- here rather than on users. One user can be in teams on many profiles: their
--- own author profile, each pen name, their imprint, the publisher they work for.
-CREATE TABLE IF NOT EXISTS private.team_members (
-    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-
-    team_id         BIGINT NOT NULL REFERENCES private.teams(id),
-    user_id         BIGINT NOT NULL REFERENCES private.users(id),
-    contact_email   VARCHAR(320)
-                    CHECK (contact_email = lower(btrim(contact_email)) AND contact_email ~ '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'),
-    -- NULL while pending: an invitation not yet accepted, or a claim on an
-    -- existing profile not yet verified
-    verified_at     TIMESTAMPTZ,
-
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_modified   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    deleted_at      TIMESTAMPTZ,
-
-    CHECK (verified_at IS NULL OR verified_at >= created_at),
-    CHECK (last_modified >= created_at),
-    CHECK (deleted_at IS NULL OR deleted_at >= created_at)
-);
-
--- A user's lists of books: the built-in "read later" list that every "mark for
--- later" action adds to, and any number of custom, playlist-style lists.
--- Lists belong to the user, not a team, so they survive leaving a team.
-CREATE TABLE IF NOT EXISTS private.lists (
-    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    public_id       UUID NOT NULL DEFAULT uuidv7() UNIQUE,
-
-    user_id         BIGINT NOT NULL REFERENCES private.users(id),
-    kind            VARCHAR(20) NOT NULL CHECK (kind IN ('read_later', 'custom')),
-    name            VARCHAR(100) NOT NULL CHECK (btrim(name) <> ''),
-    description     TEXT,
-
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_modified   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    deleted_at      TIMESTAMPTZ,
-
-    CHECK (last_modified >= created_at),
-    CHECK (deleted_at IS NULL OR deleted_at >= created_at)
-);
-
--- The books on a list, in order. Entries point at the work rather than an
--- edition, as people save "this book" rather than a particular printing.
--- Removing an entry is a hard delete (there is no history worth keeping), which
--- lets positions be unique per list and swapped freely within a transaction.
-CREATE TABLE IF NOT EXISTS private.list_entries (
-    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-
-    list_id         BIGINT NOT NULL REFERENCES private.lists(id),
-    book_id         BIGINT NOT NULL REFERENCES books(id),
-    position        INTEGER NOT NULL CHECK (position > 0),
-
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    last_modified   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-
-    UNIQUE (list_id, book_id),
-    -- Deferred so entries can be reordered without temporary collisions
-    UNIQUE (list_id, position) DEFERRABLE INITIALLY DEFERRED,
 
     CHECK (last_modified >= created_at)
 );
@@ -318,114 +198,44 @@ CREATE TABLE IF NOT EXISTS private.list_entries (
 -- Indexes
 -- ---------------------------------------------------------------------------
 
--- Foreign key lookup indexes
-CREATE INDEX IF NOT EXISTS idx_editions_book_id
-    ON editions (book_id);
+-- Hard FK indexes over all rows (referential checks see deleted rows too).
+-- FKs into the small lookup tables (formats, roles) are not indexed;
+-- their codes are never deleted.
+CREATE INDEX IF NOT EXISTS idx_editions_based_on_edition_id
+    ON editions (based_on_edition_id);
 
-CREATE INDEX IF NOT EXISTS idx_editions_translated_from_edition_id
-    ON editions (translated_from_edition_id);
+CREATE INDEX IF NOT EXISTS idx_editions_work_id
+    ON editions (work_id);
 
-CREATE INDEX IF NOT EXISTS idx_editions_publisher_id
-    ON editions (publisher_id);
+CREATE INDEX IF NOT EXISTS idx_credits_edition_id
+    ON credits (edition_id);
 
-CREATE INDEX IF NOT EXISTS idx_book_credits_book_id
-    ON book_credits (book_id);
+CREATE INDEX IF NOT EXISTS idx_credits_contributor_id
+    ON credits (contributor_id);
 
-CREATE INDEX IF NOT EXISTS idx_book_credits_profile_id
-    ON book_credits (profile_id);
-
-CREATE INDEX IF NOT EXISTS idx_book_credits_role
-    ON book_credits (role);
-
-CREATE INDEX IF NOT EXISTS idx_edition_credits_edition_id
-    ON edition_credits (edition_id);
-
-CREATE INDEX IF NOT EXISTS idx_edition_credits_profile_id
-    ON edition_credits (profile_id);
-
-CREATE INDEX IF NOT EXISTS idx_edition_credits_role
-    ON edition_credits (role);
-
-CREATE INDEX IF NOT EXISTS idx_teams_profile_id
-    ON private.teams (profile_id);
-
-CREATE INDEX IF NOT EXISTS idx_team_members_team_id
-    ON private.team_members (team_id);
-
-CREATE INDEX IF NOT EXISTS idx_team_members_user_id
-    ON private.team_members (user_id);
-
-CREATE INDEX IF NOT EXISTS idx_lists_user_id
-    ON private.lists (user_id);
-
-CREATE INDEX IF NOT EXISTS idx_list_entries_book_id
-    ON private.list_entries (book_id);
-
--- Prevent duplicate active rows. These also serve lookups on their leading
--- column.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_book_credits_unique_active
-    ON book_credits (book_id, profile_id, role)
+-- Uniqueness over active rows
+CREATE UNIQUE INDEX IF NOT EXISTS idx_credits_unique_active
+    ON credits (edition_id, role, contributor_id)
     WHERE deleted_at IS NULL;
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_edition_credits_unique_active
-    ON edition_credits (edition_id, profile_id, role)
-    WHERE deleted_at IS NULL;
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_editions_isbn_13_unique_active
-    ON editions (isbn_13)
-    WHERE isbn_13 IS NOT NULL AND deleted_at IS NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique_active
     ON private.users (email)
     WHERE deleted_at IS NULL;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_teams_profile_name_unique_active
-    ON private.teams (profile_id, name)
+-- Read paths: work -> editions filtered by language/format, contributor -> credits
+CREATE INDEX IF NOT EXISTS idx_editions_work_active
+    ON editions (work_id, language, format)
+    INCLUDE (published_on)
     WHERE deleted_at IS NULL;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_team_members_unique_active
-    ON private.team_members (team_id, user_id)
-    WHERE deleted_at IS NULL;
-
--- Every user has at most one "read later" list
-CREATE UNIQUE INDEX IF NOT EXISTS idx_lists_one_read_later_active
-    ON private.lists (user_id)
-    WHERE kind = 'read_later' AND deleted_at IS NULL;
-
--- Covering indexes for the reverse lookups
-CREATE INDEX IF NOT EXISTS idx_book_credits_profile_active
-    ON book_credits (profile_id, book_id)
-    WHERE deleted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_editions_book_active
-    ON editions (book_id, language)
-    WHERE deleted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_editions_publisher_active
-    ON editions (publisher_id, book_id)
-    WHERE deleted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_edition_credits_profile_active
-    ON edition_credits (profile_id, edition_id)
-    WHERE deleted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_teams_profile_active
-    ON private.teams (profile_id, id)
-    WHERE deleted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_team_members_user_active
-    ON private.team_members (user_id, team_id)
-    WHERE deleted_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_lists_user_active
-    ON private.lists (user_id, id)
+CREATE INDEX IF NOT EXISTS idx_credits_contributor_active
+    ON credits (contributor_id, role, edition_id)
     WHERE deleted_at IS NULL;
 
 -- ---------------------------------------------------------------------------
 -- Triggers
 -- ---------------------------------------------------------------------------
 
--- Automatically update last_modified field
 CREATE OR REPLACE FUNCTION update_last_modified()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -434,13 +244,13 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE OR REPLACE TRIGGER profiles_last_modified
-BEFORE UPDATE ON profiles
+CREATE OR REPLACE TRIGGER contributors_last_modified
+BEFORE UPDATE ON contributors
 FOR EACH ROW
 EXECUTE FUNCTION update_last_modified();
 
-CREATE OR REPLACE TRIGGER books_last_modified
-BEFORE UPDATE ON books
+CREATE OR REPLACE TRIGGER works_last_modified
+BEFORE UPDATE ON works
 FOR EACH ROW
 EXECUTE FUNCTION update_last_modified();
 
@@ -449,13 +259,8 @@ BEFORE UPDATE ON editions
 FOR EACH ROW
 EXECUTE FUNCTION update_last_modified();
 
-CREATE OR REPLACE TRIGGER book_credits_last_modified
-BEFORE UPDATE ON book_credits
-FOR EACH ROW
-EXECUTE FUNCTION update_last_modified();
-
-CREATE OR REPLACE TRIGGER edition_credits_last_modified
-BEFORE UPDATE ON edition_credits
+CREATE OR REPLACE TRIGGER credits_last_modified
+BEFORE UPDATE ON credits
 FOR EACH ROW
 EXECUTE FUNCTION update_last_modified();
 
@@ -464,105 +269,356 @@ BEFORE UPDATE ON private.users
 FOR EACH ROW
 EXECUTE FUNCTION update_last_modified();
 
-CREATE OR REPLACE TRIGGER logins_last_modified
-BEFORE UPDATE ON private.logins
+CREATE OR REPLACE TRIGGER credentials_last_modified
+BEFORE UPDATE ON private.credentials
 FOR EACH ROW
 EXECUTE FUNCTION update_last_modified();
 
-CREATE OR REPLACE TRIGGER teams_last_modified
-BEFORE UPDATE ON private.teams
-FOR EACH ROW
-EXECUTE FUNCTION update_last_modified();
+-- An original edition is the first publication: it cannot be based on
+-- another edition. Spans two tables, so it is a deferred constraint trigger
+-- checked at commit, after the work and its original edition both exist.
+CREATE OR REPLACE FUNCTION check_original_edition_has_no_source()
+RETURNS TRIGGER AS $$
+DECLARE
+    target_work_id BIGINT;
+BEGIN
+    IF TG_TABLE_NAME = 'works' THEN
+        target_work_id := NEW.id;
+    ELSE
+        target_work_id := NEW.work_id;
+    END IF;
 
-CREATE OR REPLACE TRIGGER team_members_last_modified
-BEFORE UPDATE ON private.team_members
-FOR EACH ROW
-EXECUTE FUNCTION update_last_modified();
+    IF EXISTS (
+        SELECT 1
+        FROM works w
+        INNER JOIN editions e
+            ON e.id = w.original_edition_id
+        WHERE e.based_on_edition_id IS NOT NULL
+          AND w.id = target_work_id
+    ) THEN
+        RAISE EXCEPTION 'an original edition cannot be based on another edition'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
 
-CREATE OR REPLACE TRIGGER lists_last_modified
-BEFORE UPDATE ON private.lists
-FOR EACH ROW
-EXECUTE FUNCTION update_last_modified();
+-- Constraint triggers cannot be replaced, so they are guarded like the FK above
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger WHERE tgname = 'works_original_edition_has_no_source'
+    ) THEN
+        CREATE CONSTRAINT TRIGGER works_original_edition_has_no_source
+        AFTER INSERT OR UPDATE OF original_edition_id ON works
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW
+        EXECUTE FUNCTION check_original_edition_has_no_source();
+    END IF;
 
-CREATE OR REPLACE TRIGGER list_entries_last_modified
-BEFORE UPDATE ON private.list_entries
-FOR EACH ROW
-EXECUTE FUNCTION update_last_modified();
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger WHERE tgname = 'editions_original_edition_has_no_source'
+    ) THEN
+        CREATE CONSTRAINT TRIGGER editions_original_edition_has_no_source
+        AFTER INSERT OR UPDATE OF based_on_edition_id, work_id ON editions
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW
+        EXECUTE FUNCTION check_original_edition_has_no_source();
+    END IF;
+END
+$$;
 
 -- ---------------------------------------------------------------------------
 -- Read layer
 -- ---------------------------------------------------------------------------
 
--- Derived facts (a book's title, whether an edition is the original or a
--- translation) are computed here rather than stored.
+-- Derived facts (a work's title, whether an edition is the original, a
+-- translation or an audiobook) are computed here rather than stored.
 -- CREATE OR REPLACE VIEW can only append columns; drop the view to reshape it.
-CREATE OR REPLACE VIEW book_details AS
+CREATE OR REPLACE VIEW work_details AS
 SELECT
-    b.id,
-    b.public_id,
+    w.id,
+    w.public_id,
     oe.public_id    AS original_edition_public_id,
     oe.title,
+    oe.subtitle,
     oe.description,
     oe.language     AS original_language,
-    b.created_at,
-    b.last_modified,
-    b.deleted_at
-FROM books b
+    oe.published_on AS first_published_on,
+    w.created_at,
+    w.last_modified,
+    w.deleted_at
+FROM works w
 INNER JOIN editions oe
-    ON oe.id = b.original_edition_id;
+    ON oe.id = w.original_edition_id;
 
 CREATE OR REPLACE VIEW edition_details AS
 SELECT
     e.id,
     e.public_id,
-    b.public_id                     AS book_public_id,
-    src.public_id                   AS translated_from_public_id,
-    pub.public_id                   AS publisher_public_id,
-    pub.name                        AS publisher_name,
+    e.work_id,
+    w.public_id                     AS work_public_id,
+    src.public_id                   AS based_on_public_id,
     e.title,
+    e.subtitle,
     e.description,
     e.language,
     e.format,
+    f.medium,
     e.edition_label,
     e.published_on,
-    e.isbn_13,
-    (e.id = b.original_edition_id)  AS is_original,
+    (e.id = w.original_edition_id)  AS is_original,
     (e.language <> oe.language)     AS is_translation,
     e.created_at,
     e.last_modified,
     e.deleted_at
 FROM editions e
-INNER JOIN books b
-    ON b.id = e.book_id
+INNER JOIN works w
+    ON w.id = e.work_id
 INNER JOIN editions oe
-    ON oe.id = b.original_edition_id
+    ON oe.id = w.original_edition_id
+INNER JOIN edition_formats f
+    ON f.code = e.format
 LEFT JOIN editions src
-    ON src.id = e.translated_from_edition_id
-LEFT JOIN profiles pub
-    ON pub.id = e.publisher_id;
+    ON src.id = e.based_on_edition_id;
 
--- Which public profiles each user can act as, and with what access:
--- user -> team member -> team -> profile. Only active rows are included.
-CREATE OR REPLACE VIEW private.user_profiles AS
+-- Every active credit, tagged with its work and whether it was made on the
+-- work's original edition. A work's own credits (its authors) are those on
+-- its original edition, so they are derived rather than stored twice.
+CREATE OR REPLACE VIEW credit_details AS
 SELECT
-    u.id            AS user_id,
-    u.public_id     AS user_public_id,
-    t.public_id     AS team_public_id,
-    t.name          AS team_name,
-    t.access,
-    tm.verified_at,
-    p.id            AS profile_id,
-    p.public_id     AS profile_public_id,
-    p.kind          AS profile_kind,
-    p.name          AS profile_name
-FROM private.team_members tm
-INNER JOIN private.users u
-    ON u.id = tm.user_id
-INNER JOIN private.teams t
-    ON t.id = tm.team_id
-INNER JOIN profiles p
-    ON p.id = t.profile_id
-WHERE tm.deleted_at IS NULL
-  AND u.deleted_at IS NULL
-  AND t.deleted_at IS NULL
-  AND p.deleted_at IS NULL;
+    e.work_id,
+    c.edition_id,
+    (c.edition_id = w.original_edition_id)  AS on_original,
+    c.contributor_id,
+    c.role
+FROM credits c
+INNER JOIN editions e
+    ON e.id = c.edition_id
+INNER JOIN works w
+    ON w.id = e.work_id
+WHERE c.deleted_at IS NULL
+  AND e.deleted_at IS NULL;
+
+-- ---------------------------------------------------------------------------
+-- Search
+-- ---------------------------------------------------------------------------
+
+-- The search schema is a derived projection of the catalogue, like an index:
+-- it is never written by the application, only by the triggers below, in the
+-- same transaction as the change that caused it. A new or edited entry is
+-- searchable the moment it commits, and the whole schema can be rebuilt from
+-- the base tables at any time (search.rebuild()).
+--
+-- It holds only what is searchable: active editions of active works whose
+-- original edition is active, and active authors of those works. Soft
+-- deleting a row removes it from search; restoring it puts it back.
+--
+-- Each table is in BCNF on its own (every column depends only on the key).
+-- Facts that depend on something else, such as a format's medium or a work's
+-- original language, are joined rather than copied.
+CREATE SCHEMA IF NOT EXISTS search;
+
+-- Lower-cased and accent-folded, so 'Émile' matches 'emile'. unaccent() is
+-- only STABLE, so this wrapper pins its dictionary to be usable in indexes.
+CREATE OR REPLACE FUNCTION search.normalise(value TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE STRICT PARALLEL SAFE
+AS $$
+    SELECT lower(public.unaccent('public.unaccent'::regdictionary, value));
+$$;
+
+-- A LIKE pattern matching the term anywhere, with wildcards in the term escaped
+CREATE OR REPLACE FUNCTION search.contains_pattern(term TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE STRICT PARALLEL SAFE
+AS $$
+    SELECT '%' || replace(replace(replace(term, '\', '\\'), '%', '\%'), '_', '\_') || '%';
+$$;
+
+-- One row per searchable edition, carrying the columns editions are filtered on
+CREATE TABLE IF NOT EXISTS search.editions (
+    edition_id      BIGINT PRIMARY KEY REFERENCES editions(id) ON DELETE CASCADE,
+    work_id         BIGINT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    is_original     BOOLEAN NOT NULL,
+    title           VARCHAR(500) NOT NULL,
+    language        VARCHAR(35) NOT NULL,
+    format          VARCHAR(20) NOT NULL REFERENCES edition_formats(code),
+    published_on    DATE
+);
+
+-- Who wrote each searchable work: an active author credit on its original
+-- edition, by an active contributor
+CREATE TABLE IF NOT EXISTS search.authorships (
+    contributor_id  BIGINT NOT NULL REFERENCES contributors(id) ON DELETE CASCADE,
+    work_id         BIGINT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+
+    PRIMARY KEY (contributor_id, work_id)
+);
+
+-- A work's original edition: its title, original language and first date
+CREATE UNIQUE INDEX IF NOT EXISTS idx_search_editions_original
+    ON search.editions (work_id)
+    INCLUDE (title, language, published_on)
+    WHERE is_original;
+
+-- Every filter leads with its column and ends in work_id, so a broad filter
+-- such as "all French editions" is a single index-only scan
+CREATE INDEX IF NOT EXISTS idx_search_editions_work
+    ON search.editions (work_id, language, format, published_on);
+
+CREATE INDEX IF NOT EXISTS idx_search_editions_language
+    ON search.editions (language, work_id);
+
+CREATE INDEX IF NOT EXISTS idx_search_editions_format
+    ON search.editions (format, work_id);
+
+CREATE INDEX IF NOT EXISTS idx_search_editions_published_on
+    ON search.editions (published_on, work_id);
+
+-- Substring (LIKE '%term%') and fuzzy (<%) title matching
+CREATE INDEX IF NOT EXISTS idx_search_editions_title_trgm
+    ON search.editions USING GIN (search.normalise(title) gin_trgm_ops);
+
+CREATE INDEX IF NOT EXISTS idx_search_authorships_work
+    ON search.authorships (work_id, contributor_id);
+
+-- Author names are matched on the base table: a name depends only on the
+-- contributor, so copying it into search would add nothing but a second copy
+CREATE INDEX IF NOT EXISTS idx_contributors_name_trgm
+    ON contributors USING GIN (search.normalise(name) gin_trgm_ops)
+    WHERE deleted_at IS NULL;
+
+-- Recompute every search row for one work from the base tables. Called by the
+-- triggers below; covers inserts, edits, soft deletes and restores alike.
+CREATE OR REPLACE FUNCTION search.refresh_work(target_work_id BIGINT)
+RETURNS VOID
+LANGUAGE sql
+AS $$
+    DELETE FROM search.authorships WHERE work_id = target_work_id;
+    DELETE FROM search.editions WHERE work_id = target_work_id;
+
+    INSERT INTO search.editions (
+        edition_id, work_id, is_original, title, language, format, published_on
+    )
+    SELECT
+        e.id,
+        e.work_id,
+        e.id = w.original_edition_id,
+        e.title,
+        e.language,
+        e.format,
+        e.published_on
+    FROM works w
+    INNER JOIN editions oe
+        ON oe.id = w.original_edition_id
+       AND oe.deleted_at IS NULL
+    INNER JOIN editions e
+        ON e.work_id = w.id
+       AND e.deleted_at IS NULL
+    WHERE w.id = target_work_id
+      AND w.deleted_at IS NULL;
+
+    INSERT INTO search.authorships (contributor_id, work_id)
+    SELECT DISTINCT c.contributor_id, se.work_id
+    FROM search.editions se
+    INNER JOIN credits c
+        ON c.edition_id = se.edition_id
+       AND c.role = 'author'
+       AND c.deleted_at IS NULL
+    INNER JOIN contributors ct
+        ON ct.id = c.contributor_id
+       AND ct.deleted_at IS NULL
+    WHERE se.work_id = target_work_id
+      AND se.is_original;
+$$;
+
+CREATE OR REPLACE FUNCTION search.rebuild()
+RETURNS VOID
+LANGUAGE sql
+AS $$
+    TRUNCATE search.authorships, search.editions;
+    SELECT search.refresh_work(id) FROM works;
+$$;
+
+CREATE OR REPLACE FUNCTION search.on_work_change()
+RETURNS TRIGGER AS $$
+BEGIN
+    PERFORM search.refresh_work(NEW.id);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION search.on_edition_change()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        PERFORM search.refresh_work(OLD.work_id);
+    END IF;
+    IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND NEW.work_id <> OLD.work_id) THEN
+        PERFORM search.refresh_work(NEW.work_id);
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION search.on_credit_change()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' AND OLD.role = 'author' THEN
+        PERFORM search.refresh_work(e.work_id) FROM editions e WHERE e.id = OLD.edition_id;
+    END IF;
+    IF TG_OP <> 'DELETE' AND NEW.role = 'author' THEN
+        PERFORM search.refresh_work(e.work_id) FROM editions e WHERE e.id = NEW.edition_id;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION search.on_contributor_change()
+RETURNS TRIGGER AS $$
+BEGIN
+    PERFORM search.refresh_work(work_id)
+    FROM (
+        SELECT DISTINCT e.work_id
+        FROM credits c
+        INNER JOIN editions e
+            ON e.id = c.edition_id
+        WHERE c.contributor_id = NEW.id
+          AND c.role = 'author'
+    ) affected;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Only columns that search depends on fire a refresh
+CREATE OR REPLACE TRIGGER works_search
+AFTER INSERT OR UPDATE OF original_edition_id, deleted_at ON works
+FOR EACH ROW
+EXECUTE FUNCTION search.on_work_change();
+
+CREATE OR REPLACE TRIGGER editions_search
+AFTER INSERT OR DELETE OR UPDATE OF work_id, title, language, format, published_on, deleted_at ON editions
+FOR EACH ROW
+EXECUTE FUNCTION search.on_edition_change();
+
+CREATE OR REPLACE TRIGGER credits_search
+AFTER INSERT OR DELETE OR UPDATE OF edition_id, contributor_id, role, deleted_at ON credits
+FOR EACH ROW
+EXECUTE FUNCTION search.on_credit_change();
+
+CREATE OR REPLACE TRIGGER contributors_search
+AFTER UPDATE OF deleted_at ON contributors
+FOR EACH ROW
+EXECUTE FUNCTION search.on_contributor_change();
+
+-- Populate search once for a database that predates it
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM search.editions) AND EXISTS (SELECT 1 FROM editions) THEN
+        PERFORM search.rebuild();
+    END IF;
+END
+$$;
