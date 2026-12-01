@@ -1,4 +1,4 @@
-package data
+package datastore
 
 import (
 	"context"
@@ -39,11 +39,10 @@ func SetupDB(
 	dataFolder string,
 	shouldClear bool,
 ) (*DB, error) {
-	dbFolder := filepath.Join(dataFolder, "database")
-	dbDataDir := filepath.Join(dbFolder, "postgres")
+	dbDataDir := filepath.Join(dataFolder, "postgres")
 
 	// Prepare database directory
-	if err := os.MkdirAll(dbFolder, 0755); err != nil {
+	if err := os.MkdirAll(dataFolder, 0755); err != nil {
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}
 
@@ -93,11 +92,7 @@ func SetupDB(
 	}
 
 	// Seed initial data
-	if err := SeedDBIfEmpty(
-		ctx,
-		db.DB,
-		filepath.Join(dataFolder, "seed"),
-	); err != nil {
+	if err := SeedDBIfEmpty(ctx, db.DB); err != nil {
 		return nil, fmt.Errorf("seed database: %w", err)
 	}
 
