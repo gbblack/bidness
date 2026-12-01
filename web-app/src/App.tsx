@@ -4,7 +4,7 @@ function App() {
   return (
     <>
       <div>
-        <h1> Welcome to bidness</h1>
+        <h1> Welcome our app bidness</h1>
       </div>
     </>
   );
