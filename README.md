@@ -65,6 +65,12 @@ List of commands from the `api/` directory:
 - `make tidy`	Cleans up go.mod and go.sum dependencies
 - `make clean` Removes the compiled application binary
 
+## API docs
+
+The API comes with a docs page that lists every endpoint: what it is for, what to send and what comes back. You can also try each endpoint from the page.
+
+Run `make docs` from root to view them.
+
 ## Embedded Postgres
 
 Postgres is the database we're using, run via [embedded-postgres](https://github.com/fergusstrange/embedded-postgres). This means the Go API starts and stops its own Postgres server, so there's nothing to install or run separately.

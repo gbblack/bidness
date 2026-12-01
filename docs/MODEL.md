@@ -262,11 +262,10 @@ Conventions:
 
 Development data lives in [api/data/seed](api/data/seed) and mirrors the public/private split.
 
-- The public side lists contributors and works, each work with its editions and each edition with its credits. Authors are credited on the original edition.
-- `users.json` holds each user with optional credentials.
-- The seed files predate the current model (they still use profiles) and need updating.
+- `works.json` holds the public side: 50 works, each with its editions nested inside and each edition with its credits. One edition per work is marked `original`; others point at their source edition with `based_on`. Each credit nests its contributor, so a contributor credited many times appears in full each time with the same `public_id`, and is inserted once. Authors are credited on the original edition only.
+- `users.json` holds 50 users; most carry a `password_hash` (bcrypt of `password`) and some have none, to cover users who cannot sign in yet.
 
-[seed.go](api/data/seed.go) loads them in a single transaction when the database is empty. The search triggers populate the search schema as rows are inserted. Every reference in the files is by `public_id`. If one points at something that does not exist, the seed fails with the name of the step rather than silently dropping rows.
+[seed.go](api/data/seed.go) loads both files in a single transaction when the database has no works. Edition ids are reserved from the sequence first, so each work can point at its original edition before the editions are inserted, as described in [The original edition is just an edition](#the-original-edition-is-just-an-edition). The search triggers populate the search schema as rows are inserted. Every reference in the files is by `public_id`. If one points at something that does not exist, the seed fails with the name of the step rather than silently dropping rows.
 
 ## Changing the model
 

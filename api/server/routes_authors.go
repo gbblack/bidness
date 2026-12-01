@@ -10,28 +10,41 @@ import (
 
 	sqlc "api/datastore/sqlc"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 )
 
 type Author struct {
-	ID           uuid.UUID `json:"id"`
+	ID           uuid.UUID `json:"id" doc:"Author public ID, used in /authors/{id}"`
 	Name         string    `json:"name"`
-	Bio          *string   `json:"bio"`
-	WorkCount    int64     `json:"work_count"`
+	Bio          *string   `json:"bio" doc:"Null when the author has no bio"`
+	WorkCount    int64     `json:"work_count" doc:"Number of active works the author wrote"`
 	CreatedAt    time.Time `json:"created_at"`
 	LastModified time.Time `json:"last_modified"`
 }
 
-type AuthorData struct {
-	Key     string `json:"key"`
-	Name    string `json:"name"`
-	TypeKey string `json:"type_key"`
-}
-
-func setupAuthorsRoutes(r chi.Router, db *sql.DB) {
+func setupAuthorsRoutes(r chi.Router, docs huma.API, db *sql.DB) {
 	r.Route("/authors", func(authorsRouter chi.Router) {
 		authorsRouter.Get("/{id}", getAuthor(db))
+	})
+
+	document(docs, endpoint{
+		ID:      "get-author",
+		Method:  http.MethodGet,
+		Path:    "/authors/{id}",
+		Tag:     "Authors",
+		Summary: "Author page header",
+		Description: "Name, bio and work count for the author page. " +
+			"An author is anyone credited as author on the original edition of a work.",
+		Params: []param{{
+			Name:        "id",
+			In:          "path",
+			Description: "Author public ID",
+			Type:        uuid.UUID{},
+		}},
+		Response: Author{},
+		Errors:   []int{http.StatusBadRequest, http.StatusNotFound, http.StatusInternalServerError},
 	})
 }
 

@@ -44,5 +44,4 @@ coverage.*
 profile.cov
 
 # Data files
-api/data/database/*
-!api/data/database/.gitkeep
+api/datastore/postgres*

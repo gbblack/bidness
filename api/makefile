@@ -5,7 +5,7 @@
 
 BINARY_NAME := api
 
-.PHONY: all build sqlc test test-verbose test-coverage run deps tidy fmt vet lint clean help
+.PHONY: all build sqlc docs test test-verbose test-coverage run deps tidy fmt vet lint clean help
 
 # Colors for terminal output
 GREEN := \033[0;32m
@@ -28,6 +28,11 @@ sqlc: ## Generate sqlc code
 	@echo "$(GREEN)Genrating $(BINARY_NAME)...$(NC)"
 	sqlc generate
 	@echo "$(GREEN)✓ Code generated"
+
+docs: ## Generate the OpenAPI spec (openapi.json) without starting the server
+	@echo "$(GREEN)Generating OpenAPI spec...$(NC)"
+	go run ./cmd/openapi -out openapi.json
+	@echo "$(GREEN)✓ Wrote openapi.json$(NC)"
 
 ## Test targets
 
