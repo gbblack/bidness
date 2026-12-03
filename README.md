@@ -7,7 +7,6 @@ for bro - thank you bro from NB
 
 - Build tool -> [make](https://www.gnu.org/software/make/)
 
-### Frontend
 # Bidness – Frontend
 
 The frontend for **Bidness**, built with React and TypeScript as part of the Bidness monorepo.
