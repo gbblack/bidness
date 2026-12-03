@@ -1,5 +1,5 @@
 # bidness
-for bro
+for bro - thank you bro from NB
 
 ## Tooling
 
@@ -7,20 +7,61 @@ for bro
 
 - Build tool -> [make](https://www.gnu.org/software/make/)
 
-### Frontend (provisional)
+### Frontend
+# Bidness – Frontend
 
-- **Programming language:** [TypeScript](https://www.typescriptlang.org/)
-- **JavaScript runtime:** [Node.js](https://nodejs.org/en)
-- **Package manager:** [pnpm](https://pnpm.io/)
-- **UI library:** [React](https://react.dev/)
-- **React optimisation:** [React Compiler](https://react.dev/learn/react-compiler)
-- **Build tool:** [Vite](https://vite.dev/)
-- **Routing:** [React Router](https://reactrouter.com/)
-- **Styling:** [Tailwind CSS](https://tailwindcss.com/)
-- **UI components:** [TBC]()
-- **API client and data fetching:** [Axios](https://axios-http.com/)
-- **Testing:** [Vitest](https://vitest.dev/) + [React Testing Library](https://testing-library.com/docs/react-testing-library/intro/)
-- **Linting and formatting:** [Oxc](https://oxc.rs/) (Oxlint + Oxfmt)
+The frontend for **Bidness**, built with React and TypeScript as part of the Bidness monorepo.
+
+## Tech Stack
+
+- **React** – UI development
+- **TypeScript** – Type safety
+- **Vite** – Development server and build tooling
+- **React Compiler** – React optimisation
+- **Tailwind CSS** – Styling
+- **React Router** – Client-side routing
+- **Axios** – API communication
+- **Oxlint** – Code linting
+- **Prettier** – Code formatting
+
+## Getting Started
+
+### Prerequisites
+
+- Node.js
+- pnpm
+
+### Install Dependencies
+
+Run from the repository root:
+
+```bash
+pnpm install
+```
+
+### Start Development Server
+
+```bash
+pnpm --filter web-app dev
+```
+
+The frontend runs locally at `http://localhost:5173`.
+
+### Production Build
+
+```bash
+pnpm --filter web-app build
+```
+
+### Preview Production Build
+
+```bash
+pnpm --filter web-app preview
+```
+
+## Development
+
+The frontend is managed within the Bidness pnpm monorepo. Dependencies are managed using pnpm, with shared workspace configuration at the repository root.
 
 ### Backend (provisional)
 
